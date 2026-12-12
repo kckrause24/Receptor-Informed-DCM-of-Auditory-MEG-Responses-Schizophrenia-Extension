@@ -1,0 +1,326 @@
+
+% =========================================================
+% FESZ ARTEFACT REJECTION AND ROBUST AVERAGING
+% =========================================================
+% MSc Thesis Project - Extended FESZ Analysis
+%
+% 1. Calculate participant-specific artefact threshold
+% 2. Perform artefact rejection
+% 3. Verify rejected and retained trials
+% 4. Perform robust averaging
+% 5. Verify averaged dataset
+% 6. Perform ranked-channel QC
+% =========================================================
+
+%% STEP 1: Select participant
+
+subject = strtrim(input('Enter participant ID: ','s'));
+
+workdir = ['/Users/klauskrause/Documents/MATLAB/' ...
+    'ds004837_FESZ_spm'];
+
+input_file = fullfile(workdir, ...
+    ['flp_fhp_dbe_' subject '_run-01.mat']);
+
+artefact_file = fullfile(workdir, ...
+    ['aflp_fhp_dbe_' subject '_run-01.mat']);
+
+average_file = fullfile(workdir, ...
+    ['maflp_fhp_dbe_' subject '_run-01.mat']);
+
+%% STEP 2: Overwrite protection
+
+assert(isfile(input_file), ...
+    'Filtered input dataset not found.');
+
+assert(~isfile(artefact_file), ...
+    'Artefact-marked MAT file already exists.');
+
+assert(~isfile(strrep(artefact_file,'.mat','.dat')), ...
+    'Artefact-marked DAT file already exists.');
+
+assert(~isfile(average_file), ...
+    'Averaged MAT file already exists.');
+
+assert(~isfile(strrep(average_file,'.mat','.dat')), ...
+    'Averaged DAT file already exists.');
+
+%% STEP 3: Load and verify dataset
+
+D = spm_eeg_load(input_file);
+
+assert(strcmp(type(D),'single'), ...
+    'Expected single-trial data.');
+
+assert(nchannels(D) == 102, ...
+    'Expected 102 magnetometers.');
+
+assert(all(strcmp(chantype(D),'MEGMAG')), ...
+    'Expected magnetometers only.');
+
+assert(abs(fsample(D)-200) < 1e-6, ...
+    'Unexpected sampling frequency.');
+
+assert(nsamples(D) == 81, ...
+    'Unexpected number of samples.');
+
+assert(isempty(badtrials(D)), ...
+    'Input dataset already contains marked bad trials.');
+
+initial_bad_channels = badchannels(D);
+
+good_idx = setdiff(1:nchannels(D), ...
+    initial_bad_channels);
+
+assert(~isempty(good_idx),'No good channels available.');
+
+fprintf('\n====================================\n');
+fprintf('PARTICIPANT: %s\n',subject);
+fprintf('Total trials: %d\n',ntrials(D));
+fprintf('Good channels: %d\n',numel(good_idx));
+fprintf('Bad channels: %d\n', ...
+    numel(initial_bad_channels));
+fprintf('====================================\n');
+
+%% STEP 4: Calculate artefact threshold
+
+trial_peak = zeros(ntrials(D),1);
+
+for tr = 1:ntrials(D)
+
+    X = double(D(good_idx,:,tr));
+
+    assert(all(isfinite(X(:))), ...
+        'Non-finite data detected.');
+
+    trial_peak(tr) = max(abs(X(:)));
+
+end
+
+threshold = prctile(trial_peak,97.5);
+
+assert(isfinite(threshold) && threshold > 0, ...
+    'Invalid artefact threshold.');
+
+expected_bad = find(trial_peak > threshold);
+
+fprintf('\nARTEFACT THRESHOLD CALIBRATION\n');
+fprintf('Threshold: %.2f\n',threshold);
+fprintf('Expected rejected trials: %d\n', ...
+    numel(expected_bad));
+fprintf('Expected rejection rate: %.2f%%\n', ...
+    100*numel(expected_bad)/ntrials(D));
+
+%% STEP 5: Artefact rejection
+
+fprintf('\nRUNNING ARTEFACT REJECTION\n');
+
+S = [];
+
+S.D = input_file;
+S.mode = 'reject';
+S.badchanthresh = 0.2;
+S.append = true;
+S.prefix = 'a';
+
+S.methods(1).channels = {'MEG'};
+S.methods(1).fun = 'threshchan';
+S.methods(1).settings.threshold = threshold;
+S.methods(1).settings.excwin = 400;
+
+D_art = spm_eeg_artefact(S);
+
+%% STEP 6: Verify artefact rejection
+
+D_art = spm_eeg_load(artefact_file);
+
+bad_idx = badtrials(D_art);
+
+good_trial_idx = setdiff(1:ntrials(D_art), ...
+    bad_idx);
+
+rejection_pct = ...
+    100*numel(bad_idx)/ntrials(D_art);
+
+fprintf('\nARTEFACT REJECTION RESULTS\n');
+fprintf('Participant: %s\n',subject);
+fprintf('Threshold: %.2f\n',threshold);
+fprintf('Total trials: %d\n',ntrials(D_art));
+fprintf('Rejected trials: %d\n',numel(bad_idx));
+fprintf('Retained trials: %d\n', ...
+    numel(good_trial_idx));
+fprintf('Rejection rate: %.2f%%\n',rejection_pct);
+
+fprintf('Bad channels after rejection: %d\n', ...
+    numel(badchannels(D_art)));
+
+if ~isempty(badchannels(D_art))
+    disp(chanlabels(D_art,badchannels(D_art)));
+end
+
+%% STEP 7: Condition-specific trial counts
+
+conds = conditions(D_art);
+
+condition_names = {'Standard', ...
+                   'Pitch Deviant', ...
+                   'Duration Deviant'};
+
+condition_total = zeros(3,1);
+condition_bad = zeros(3,1);
+condition_good = zeros(3,1);
+
+fprintf('\nCONDITION-WISE TRIAL COUNTS\n');
+
+for c = 1:3
+
+    idx = find(strcmp(conds,condition_names{c}));
+
+    condition_total(c) = numel(idx);
+
+    condition_bad(c) = ...
+        numel(intersect(idx,bad_idx));
+
+    condition_good(c) = ...
+        numel(intersect(idx,good_trial_idx));
+
+    fprintf('%s: Total = %d | Bad = %d | Good = %d\n', ...
+        condition_names{c}, ...
+        condition_total(c), ...
+        condition_bad(c), ...
+        condition_good(c));
+
+end
+
+%% STEP 8: Safety checks before averaging
+
+assert(ntrials(D_art) == ntrials(D), ...
+    'Unexpected change in total trial count.');
+
+assert(isequal(sort(badchannels(D_art)), ...
+    sort(initial_bad_channels)), ...
+    'Bad-channel list changed. Review before averaging.');
+
+assert(isequal(sort(bad_idx(:)), ...
+    sort(expected_bad(:))), ...
+    'Actual rejected trials differ from predicted trials.');
+
+assert(all(condition_good > 0), ...
+    'At least one condition has no retained trials.');
+
+%% STEP 9: Robust averaging
+
+fprintf('\nRUNNING ROBUST AVERAGING\n');
+
+S = [];
+
+S.D = artefact_file;
+
+S.robust = [];
+S.robust.ks = 3;
+S.robust.bycondition = 1;
+S.robust.savew = 1;
+
+S.removebad = 1;
+S.plv = 0;
+S.prefix = 'm';
+
+D_avg = spm_eeg_average(S);
+
+%% STEP 10: Verify averaged dataset
+
+D_avg = spm_eeg_load(average_file);
+
+assert(strcmp(type(D_avg),'evoked'), ...
+    'Expected evoked dataset.');
+
+assert(nchannels(D_avg) == 102, ...
+    'Unexpected channel count.');
+
+assert(ntrials(D_avg) == 3, ...
+    'Expected three averaged conditions.');
+
+assert(nsamples(D_avg) == 81, ...
+    'Unexpected sample count.');
+
+assert(abs(fsample(D_avg)-200) < 1e-6, ...
+    'Unexpected sampling frequency.');
+
+assert(isequal(sort(conditions(D_avg)), ...
+    sort(condition_names)), ...
+    'Unexpected averaged condition labels.');
+
+fprintf('\nROBUST AVERAGING VERIFICATION\n');
+fprintf('Channels: %d\n',nchannels(D_avg));
+fprintf('Conditions: %d\n',ntrials(D_avg));
+fprintf('Samples: %d\n',nsamples(D_avg));
+fprintf('Sampling rate: %.0f Hz\n',fsample(D_avg));
+fprintf('Bad channels: %d\n', ...
+    numel(badchannels(D_avg)));
+
+fprintf('\nCondition order:\n');
+disp(conditions(D_avg));
+
+%% STEP 11: Ranked-channel QC
+
+labels = chanlabels(D_avg);
+conds_avg = conditions(D_avg);
+
+avg_good_idx = setdiff(1:nchannels(D_avg), ...
+    badchannels(D_avg));
+
+fprintf('\nPOST-AVERAGE RANKED-CHANNEL QC\n');
+
+for c = 1:ntrials(D_avg)
+
+    X = double(D_avg(avg_good_idx,:,c));
+
+    assert(all(isfinite(X(:))), ...
+        'Non-finite averaged data detected.');
+
+    peak = max(abs(X),[],2);
+
+    median_peak = median(peak);
+
+    assert(median_peak > 0, ...
+        'Zero median channel amplitude.');
+
+    [sorted_peak,idx] = sort(peak,'descend');
+
+    fprintf('\n%s\n',conds_avg{c});
+
+    fprintf('Median channel peak: %.2f\n', ...
+        median_peak);
+
+    for k = 1:min(10,numel(idx))
+
+        channel_idx = avg_good_idx(idx(k));
+
+        fprintf(['%2d. %s | Peak: %.2f | ' ...
+            'Ratio to median: %.2f\n'], ...
+            k,labels{channel_idx},sorted_peak(k), ...
+            sorted_peak(k)/median_peak);
+
+    end
+
+end
+
+%% STEP 12: Final summary
+
+fprintf('\n====================================\n');
+fprintf('ARTEFACT REJECTION AND AVERAGING COMPLETE\n');
+fprintf('====================================\n');
+
+fprintf('Participant: %s\n',subject);
+fprintf('Artefact threshold: %.2f\n',threshold);
+fprintf('Rejected trials: %d\n',numel(bad_idx));
+fprintf('Retained trials: %d\n',numel(good_trial_idx));
+fprintf('Rejection rate: %.2f%%\n',rejection_pct);
+fprintf('Bad channels: %d\n', ...
+    numel(badchannels(D_avg)));
+
+fprintf('\nFinal averaged file:\n%s\n',average_file);
+
+fprintf('====================================\n');
+fprintf('NEXT STEP: FINAL QC RECORD\n');
+fprintf('====================================\n');
