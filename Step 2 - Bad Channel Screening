@@ -1,0 +1,267 @@
+
+% =========================================================
+% AUTOMATED FESZ BAD-CHANNEL SCREENING
+% =========================================================
+% MSc Thesis Project - Extended FESZ Analysis
+%
+% Purpose:
+% Screen all magnetometers across all trials for persistent
+% unusually high or low amplitudes.
+%
+% This script is read-only and does not mark bad channels
+% or modify the original MEG dataset.
+% =========================================================
+
+%% STEP 1: Select participant
+
+subject = strtrim(input('Enter participant ID: ','s'));
+
+workdir = ['/Users/klauskrause/Documents/MATLAB/' ...
+    'ds004837_FESZ_spm'];
+
+input_file = fullfile(workdir, ...
+    ['flp_fhp_dbe_' subject '_run-01.mat']);
+
+assert(isfile(input_file), ...
+    'Participant dataset not found.');
+
+D = spm_eeg_load(input_file);
+
+fprintf('\n====================================\n');
+fprintf('AUTOMATED BAD-CHANNEL SCREENING\n');
+fprintf('====================================\n');
+fprintf('Participant: %s\n',subject);
+fprintf('Dataset: %s\n',input_file);
+fprintf('Trials in dataset: %d\n',ntrials(D));
+fprintf('Channels: %d\n',nchannels(D));
+fprintf('====================================\n\n');
+
+%% STEP 2: Verify dataset
+
+labels = chanlabels(D);
+conds = conditions(D);
+
+nc = nchannels(D);
+nt = ntrials(D);
+
+assert(strcmp(type(D),'single'), ...
+    'Expected single-trial data.');
+
+assert(all(strcmp(chantype(D),'MEGMAG')), ...
+    'Expected magnetometers only.');
+
+assert(nc == 102, ...
+    'Expected 102 magnetometers.');
+
+assert(abs(fsample(D)-200) < 1e-6, ...
+    'Expected sampling frequency of 200 Hz.');
+
+assert(nsamples(D) == 81, ...
+    'Expected 81 samples per trial.');
+
+assert(isempty(badchannels(D)), ...
+    'Dataset already contains marked bad channels.');
+
+assert(isempty(badtrials(D)), ...
+    'Dataset already contains marked bad trials.');
+
+%% STEP 3: Screening parameters
+
+z_threshold = 3.5;
+persistent_threshold = 50;
+watch_threshold = 20;
+
+noisy = false(nc,nt);
+quiet = false(nc,nt);
+
+%% STEP 4: Screen every trial
+
+for tr = 1:nt
+
+    X = double(D(:,:,tr));
+
+    assert(all(isfinite(X(:))), ...
+        'Non-finite data detected.');
+
+    % Peak-to-peak amplitude for each channel
+    p2p = max(X,[],2) - min(X,[],2);
+
+    % Log-transform amplitudes
+    metric = log(max(p2p,realmin));
+
+    % Robust centre and spread
+    centre = median(metric);
+
+    spread = 1.4826 * median(abs(metric-centre));
+
+    assert(spread > 0, ...
+        'Degenerate channel amplitude distribution.');
+
+    % Robust z-score
+    z = (metric-centre)./spread;
+
+    % Identify unusually noisy and quiet channels
+    noisy(:,tr) = z > z_threshold;
+    quiet(:,tr) = z < -z_threshold;
+
+end
+
+%% STEP 5: Calculate condition-specific percentages
+
+condition_names = {'Standard', ...
+                   'Pitch Deviant', ...
+                   'Duration Deviant'};
+
+noisy_pct = zeros(nc,3);
+quiet_pct = zeros(nc,3);
+
+for c = 1:3
+
+    idx = strcmp(conds,condition_names{c});
+
+    assert(any(idx),'Missing experimental condition.');
+
+    noisy_pct(:,c) = 100*mean(noisy(:,idx),2);
+
+    quiet_pct(:,c) = 100*mean(quiet(:,idx),2);
+
+end
+
+% Equal weighting across experimental conditions
+
+mean_noisy = mean(noisy_pct,2);
+mean_quiet = mean(quiet_pct,2);
+
+%% STEP 6: Identify persistent abnormal channels
+
+persistent_noisy = ...
+    mean_noisy >= persistent_threshold & ...
+    sum(noisy_pct >= persistent_threshold,2) >= 2;
+
+persistent_quiet = ...
+    mean_quiet >= persistent_threshold & ...
+    sum(quiet_pct >= persistent_threshold,2) >= 2;
+
+candidate = persistent_noisy | persistent_quiet;
+
+%% STEP 7: Identify watch-list channels
+
+watchlist = ...
+    (any(noisy_pct >= watch_threshold,2) | ...
+     any(quiet_pct >= watch_threshold,2)) & ...
+     ~candidate;
+
+%% STEP 8: Assign provisional screening status
+
+status = repmat("Retain",nc,1);
+
+status(watchlist) = "Watch-list";
+
+status(candidate) = "Review candidate";
+
+%% STEP 9: Create screening results table
+
+T = table( ...
+    string(labels(:)), ...
+    noisy_pct(:,1), ...
+    noisy_pct(:,2), ...
+    noisy_pct(:,3), ...
+    mean_noisy, ...
+    mean_quiet, ...
+    status, ...
+    'VariableNames', ...
+    {'Channel', ...
+     'StandardNoisyPct', ...
+     'PitchNoisyPct', ...
+     'DurationNoisyPct', ...
+     'MeanNoisyPct', ...
+     'MeanQuietPct', ...
+     'Status'});
+
+% Rank channels by maximum abnormality percentage
+
+T.Priority = max([noisy_pct quiet_pct],[],2);
+
+T = sortrows(T,'Priority','descend');
+
+%% STEP 10: Display screening results
+
+fprintf('\nTOP 20 SUSPICIOUS CHANNELS\n');
+
+disp(T(1:min(20,height(T)),:));
+
+fprintf('\nPERSISTENT BAD-CHANNEL CANDIDATES\n');
+
+disp(T(T.Status == "Review candidate",:));
+
+fprintf('\nWATCH-LIST CHANNELS\n');
+
+disp(T(T.Status == "Watch-list",:));
+
+%% STEP 11: Display final screening summary
+
+fprintf('\n====================================\n');
+fprintf('SCREENING SUMMARY\n');
+fprintf('====================================\n');
+
+fprintf('Participant: %s\n',subject);
+fprintf('Trials screened: %d\n',nt);
+fprintf('Channels screened: %d\n',nc);
+
+fprintf('Persistent candidates: %d\n',sum(candidate));
+
+fprintf('Watch-list channels: %d\n',sum(watchlist));
+
+fprintf('Provisionally retained channels: %d\n', ...
+    sum(~candidate & ~watchlist));
+
+fprintf('====================================\n');
+
+fprintf('\nNo channels have been marked or removed.\n');
+fprintf('Manual visual confirmation is required.\n');
+
+%% STEP 12: Save screening results
+
+qc_dir = fullfile(workdir,'QC_Records');
+
+if ~isfolder(qc_dir)
+    mkdir(qc_dir);
+end
+
+qc_file = fullfile(qc_dir, ...
+    [subject '_bad_channel_screening.csv']);
+
+if ~isfile(qc_file)
+
+    writetable(T,qc_file);
+
+    fprintf('\nScreening results saved to:\n%s\n',qc_file);
+
+else
+
+    fprintf('\nExisting QC record preserved:\n%s\n',qc_file);
+
+end
+
+%% STEP 13: Select representative trials for manual QC
+
+fprintf('\n====================================\n');
+fprintf('TRIALS FOR MANUAL VISUAL INSPECTION\n');
+fprintf('====================================\n');
+
+for c = 1:numel(condition_names)
+
+    idx = find(strcmp(conds,condition_names{c}));
+
+    selected = idx(round(linspace( ...
+        1,numel(idx),min(10,numel(idx)))));
+
+    fprintf('\n%s:\n',condition_names{c});
+
+    disp(selected(:)');
+
+end
+
+fprintf('\nNEXT STEP: MANUAL VISUAL INSPECTION\n');
+fprintf('Run spm_eeg_review(D) to open the GUI.\n');
+fprintf('====================================\n');
