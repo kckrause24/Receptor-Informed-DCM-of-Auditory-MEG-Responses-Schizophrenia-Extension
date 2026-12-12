@@ -1,0 +1,293 @@
+
+clear; clc;
+
+% =========================================================
+% INITIALISE SPM
+% =========================================================
+addpath('/Users/klauskrause/Documents/MATLAB/spm');
+
+spm('defaults', 'eeg');
+spm_jobman('initcfg');
+
+% =========================================================
+% EDIT ONLY THESE LINES FOR EACH PARTICIPANT
+% =========================================================
+subj = 'sub-2318A';
+runname = 'run-01';
+
+dataset_root = '/Users/klauskrause/Desktop/ds004837';
+
+workdir = ['/Users/klauskrause/Documents/MATLAB/' ...
+           'ds004837_FESZ_spm'];
+
+% =========================================================
+% 0. VERIFY PARTICIPANT DIAGNOSIS
+% =========================================================
+metadata_file = fullfile(dataset_root, ...
+    'derivatives', 'participants.csv');
+
+assert(isfile(metadata_file), ...
+    'Participant metadata file not found.');
+
+meta = readtable(metadata_file, ...
+    'TextType', 'string', ...
+    'VariableNamingRule', 'preserve');
+
+assert(all(ismember({'RECID','SUBTYPE2'}, ...
+    meta.Properties.VariableNames)), ...
+    'Required metadata columns are missing.');
+
+% Extract numeric ID: sub-2266A -> 2266
+participant_id = regexp(subj, '\d+', 'match', 'once');
+
+idx = find(strcmp(strtrim(string(meta.RECID)), ...
+                  participant_id));
+
+assert(numel(idx) == 1, ...
+    'Participant missing or duplicated in metadata.');
+
+actual_group = strtrim(string(meta.SUBTYPE2(idx)));
+
+fprintf('\n====================================\n');
+fprintf('PARTICIPANT VERIFICATION\n');
+fprintf('Participant: %s\n', subj);
+fprintf('Diagnosis:   %s\n', actual_group);
+fprintf('====================================\n\n');
+
+assert(strcmpi(actual_group, 'FESZ'), ...
+    'STOP: This participant is not classified as FESZ.');
+
+disp('Diagnosis verified: FESZ');
+
+% =========================================================
+% PREPARE FILE PATHS
+% =========================================================
+rawfile = fullfile(dataset_root, subj, ...
+    'ses-0001', 'meg', ...
+    [subj '_ses-0001_task-attnmod_' runname '_meg.fif']);
+
+assert(isfile(rawfile), ...
+    'Raw FIF file not found. Check participant and run.');
+
+if ~exist(workdir, 'dir')
+    mkdir(workdir);
+end
+
+continuous_name = ...
+    ['spmeeg_' subj '_ses-0001_task-attnmod_' ...
+     runname '_meg'];
+
+trialfile = fullfile(workdir, ...
+    ['trialdef_' subj '_' runname '.mat']);
+
+epoch_name = ['e_' subj '_' runname];
+
+final_name = ['flp_fhp_db' epoch_name '.mat'];
+
+% Prevent overwriting existing intermediate or final files
+expected_files = {
+    fullfile(workdir, [continuous_name '.mat'])
+    trialfile
+    fullfile(workdir, [epoch_name '.mat'])
+    fullfile(workdir, ['b' epoch_name '.mat'])
+    fullfile(workdir, ['db' epoch_name '.mat'])
+    fullfile(workdir, ['fhp_db' epoch_name '.mat'])
+    fullfile(workdir, final_name)
+};
+
+already_exists = expected_files( ...
+    cellfun(@isfile, expected_files));
+
+assert(isempty(already_exists), ...
+    'STOP: Existing preprocessing file detected: %s', ...
+    strjoin(already_exists, ', '));
+
+cd(workdir);
+
+fprintf('Starting fixed preprocessing for %s\n', subj);
+
+% =========================================================
+% 1. CONVERT RAW FIF -> CONTINUOUS SPM
+% =========================================================
+disp('STEP 1: Converting raw FIF to SPM');
+
+S = [];
+S.dataset = rawfile;
+S.outfile = continuous_name;
+S.channels = 'MEG';
+S.mode = 'continuous';
+
+D_cont = spm_eeg_convert(S);
+
+% =========================================================
+% 2. DEFINE TRIALS
+% =========================================================
+disp('STEP 2: Defining auditory trials');
+
+D = spm_eeg_load( ...
+    fullfile(workdir, [continuous_name '.mat']));
+
+ev = events(D);
+
+sel = strcmp({ev.type}, 'STI101_up');
+
+rawvals = {ev(sel).value};
+times = [ev(sel).time]';
+
+% Support numeric or text trigger values
+vals = nan(numel(rawvals), 1);
+
+for k = 1:numel(rawvals)
+    if isnumeric(rawvals{k})
+        vals(k) = double(rawvals{k});
+    else
+        vals(k) = str2double(string(rawvals{k}));
+    end
+end
+
+trl = [];
+conditionlabels = {};
+
+for k = 1:numel(vals)
+
+    if ismember(vals(k), [1 2 3])
+
+        onset_sample = round(times(k) * D.fsample);
+
+        start_sample = onset_sample + ...
+            round((-100/1000) * D.fsample);
+
+        end_sample = onset_sample + ...
+            round((300/1000) * D.fsample);
+
+        offset = round((-100/1000) * D.fsample);
+
+        trl(end+1, :) = ...
+            [start_sample end_sample offset]; %#ok<SAGROW>
+
+        if vals(k) == 1
+            conditionlabels{end+1,1} = ...
+                'Standard'; %#ok<SAGROW>
+
+        elseif vals(k) == 2
+            conditionlabels{end+1,1} = ...
+                'Pitch Deviant'; %#ok<SAGROW>
+
+        elseif vals(k) == 3
+            conditionlabels{end+1,1} = ...
+                'Duration Deviant'; %#ok<SAGROW>
+        end
+    end
+end
+
+assert(~isempty(trl), ...
+    'No valid auditory trials were found.');
+
+save(trialfile, 'trl', 'conditionlabels');
+
+fprintf('\nTRIAL DEFINITION SUMMARY\n');
+fprintf('Total: %d\n', size(trl,1));
+fprintf('Standard: %d\n', ...
+    sum(strcmp(conditionlabels, 'Standard')));
+fprintf('Pitch Deviant: %d\n', ...
+    sum(strcmp(conditionlabels, 'Pitch Deviant')));
+fprintf('Duration Deviant: %d\n\n', ...
+    sum(strcmp(conditionlabels, 'Duration Deviant')));
+
+% =========================================================
+% 3. CONVERT CONTINUOUS -> EPOCHED
+% =========================================================
+disp('STEP 3: Converting to epoched MEG');
+
+S = [];
+S.dataset = fullfile(workdir, ...
+    [continuous_name '.mat']);
+
+S.outfile = epoch_name;
+S.channels = 'MEG';
+S.mode = 'epoched';
+
+% Use saved trial definition file
+S.trl = trialfile;
+S.conditionlabels = conditionlabels;
+
+D_ep = spm_eeg_convert(S);
+
+% =========================================================
+% 4. BASELINE CORRECTION
+% =========================================================
+disp('STEP 4: Baseline correction (-100 to 0 ms)');
+
+S = [];
+S.D = fullfile(workdir, [epoch_name '.mat']);
+S.timewin = [-100 0];
+S.prefix = 'b';
+
+D_bc = spm_eeg_bc(S);
+
+% =========================================================
+% 5. DOWNSAMPLE TO 200 Hz
+% =========================================================
+disp('STEP 5: Downsampling to 200 Hz');
+
+S = [];
+S.D = fullfile(workdir, D_bc.fname);
+S.fsample_new = 200;
+S.prefix = 'd';
+
+D_ds = spm_eeg_downsample(S);
+
+% =========================================================
+% 6. HIGH-PASS FILTER AT 0.5 Hz
+% =========================================================
+disp('STEP 6: High-pass filtering at 0.5 Hz');
+
+S = [];
+S.D = fullfile(workdir, D_ds.fname);
+
+S.band = 'high';
+S.freq = 0.5;
+S.type = 'butterworth';
+S.dir = 'twopass';
+S.prefix = 'fhp_';
+
+D_hp = spm_eeg_filter(S);
+
+% =========================================================
+% 7. LOW-PASS FILTER AT 20 Hz
+% =========================================================
+disp('STEP 7: Low-pass filtering at 20 Hz');
+
+S = [];
+S.D = fullfile(workdir, D_hp.fname);
+
+S.band = 'low';
+S.freq = 20;
+S.type = 'butterworth';
+S.dir = 'twopass';
+S.prefix = 'flp_';
+
+D_lp = spm_eeg_filter(S);
+
+% =========================================================
+% FINAL VERIFICATION
+% =========================================================
+final_file = fullfile(workdir, D_lp.fname);
+
+assert(isfile(final_file), ...
+    'Expected final pre-QC file was not created.');
+
+D_final = spm_eeg_load(final_file);
+
+fprintf('\n====================================\n');
+fprintf('FIXED PREPROCESSING COMPLETE\n');
+fprintf('====================================\n');
+
+fprintf('Participant: %s\n', subj);
+fprintf('Verified group: %s\n', actual_group);
+fprintf('Sampling rate: %.0f Hz\n', D_final.fsample);
+
+fprintf('\nFinal pre-QC file:\n%s\n', final_file);
+
+fprintf('\nNEXT STEP: MANUAL BAD-CHANNEL QC\n');
+fprintf('====================================\n');
